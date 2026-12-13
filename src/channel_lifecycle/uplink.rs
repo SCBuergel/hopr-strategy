@@ -15,12 +15,23 @@ use std::time::{Duration, Instant};
 ///
 /// An outage shorter than a tick leaves no trace in a per-tick snapshot, and the
 /// transport needs some ten seconds without connectivity before it drops its peers.
-pub(crate) const UPLINK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const UPLINK_SAMPLE_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
 
 /// Notices when this node loses most of its peers at once.
+///
+/// The baseline follows the count slowly in both directions, an eighth of the gap
+/// per sample. A burst of connections that comes and goes within a sample or two
+/// can therefore not lift it far enough to make the honest peers look like a
+/// remnant. Whoever wants to fake an outage has to keep several times the node's
+/// peer count connected over several samples, each time, and gains only that
+/// low-quality channels stay open for the length of the hold.
 #[derive(Debug, Default)]
 pub(crate) struct UplinkWatch {
-    /// Recent normal connected-peer count: rises at once, falls slowly.
+    /// Recent normal connected-peer count, smoothed over the last samples.
     baseline: usize,
     /// When the current outage was first seen.
     cut_off_since: Option<Instant>,
@@ -52,7 +63,7 @@ impl UplinkWatch {
         }
         self.cut_off_since = None;
         self.baseline = if connected >= self.baseline {
-            connected
+            self.baseline + (connected - self.baseline).div_ceil(8)
         } else {
             self.baseline - (self.baseline - connected).div_ceil(8)
         };
@@ -75,11 +86,20 @@ mod tests {
         Duration::from_secs(s)
     }
 
+    /// A watch that has seen `connected` peers for long enough to take it as normal.
+    fn settled(connected: usize, now: Instant) -> UplinkWatch {
+        let mut watch = UplinkWatch::default();
+        for _ in 0..100 {
+            assert!(!watch.note(connected, now));
+        }
+        assert_eq!(watch.baseline, connected);
+        watch
+    }
+
     #[test]
     fn losing_most_peers_at_once_should_read_as_an_outage_until_the_hold_ends() {
-        let mut watch = UplinkWatch::default();
         let t0 = Instant::now();
-        assert!(!watch.note(190, t0));
+        let mut watch = settled(190, t0);
         assert!(watch.note(19, t0 + secs(15)), "a new outage is reported once");
         assert!(!watch.note(19, t0 + secs(20)), "the same outage is not reported again");
         assert!(!watch.note(185, t0 + secs(40)));
@@ -93,8 +113,8 @@ mod tests {
 
     #[test]
     fn peers_leaving_gradually_should_not_read_as_an_outage() {
-        let mut watch = UplinkWatch::default();
         let t0 = Instant::now();
+        let mut watch = settled(190, t0);
         for (i, connected) in [190usize, 170, 150, 130, 110, 95, 80, 70, 60, 50]
             .into_iter()
             .enumerate()
@@ -115,9 +135,8 @@ mod tests {
 
     #[test]
     fn a_lasting_loss_of_peers_should_become_the_new_normal() {
-        let mut watch = UplinkWatch::default();
         let t0 = Instant::now();
-        watch.note(190, t0);
+        let mut watch = settled(190, t0);
         assert!(watch.note(40, t0 + secs(5)));
         let late = t0 + secs(5) + UplinkWatch::MAX_OUTAGE + secs(5);
         assert!(!watch.note(40, late - secs(10)), "still the same outage");
@@ -131,10 +150,23 @@ mod tests {
 
     #[test]
     fn a_zero_hold_should_never_hold() {
-        let mut watch = UplinkWatch::default();
         let t0 = Instant::now();
-        watch.note(190, t0);
+        let mut watch = settled(190, t0);
         assert!(watch.note(0, t0 + secs(5)));
         assert!(!watch.cut_off_within(Duration::ZERO, t0 + secs(5)));
+    }
+
+    #[test]
+    fn a_short_burst_of_extra_peers_should_not_read_as_an_outage_when_it_ends() {
+        let t0 = Instant::now();
+        let mut watch = settled(100, t0);
+        for i in 1..=2 {
+            assert!(!watch.note(1000, t0 + secs(5 * i)), "the burst arrives");
+        }
+        assert!(
+            !watch.note(100, t0 + secs(15)),
+            "the burst leaves, the honest peers remain"
+        );
+        assert!(!watch.cut_off_within(HOLD, t0 + secs(16)));
     }
 }

@@ -1408,6 +1408,9 @@ where
             // retires a channel. The disconnect streaks above keep counting, so a
             // peer that is still away when the hold ends is retired on that tick.
             let hold = self.cfg.restart.startup_close_grace_period;
+            // Sampled again: the connectivity read above may be later than the
+            // sample this tick started with.
+            self.sample_uplink();
             let own_outage = self.uplink_watch.lock().cut_off_within(hold, std::time::Instant::now());
             let (closes_ranked, connectivity_closes) = if own_outage {
                 let judged = closes_ranked.iter().chain(&disconnected).collect::<HashSet<_>>().len();
@@ -1420,7 +1423,7 @@ where
                     })
                     .collect();
                 debug!(
-                    held = judged - drained.len(),
+                    held = judged.saturating_sub(drained.len()),
                     ?hold,
                     "channel-lifecycle: closes held: this node was cut off from most of its peers"
                 );
@@ -3998,7 +4001,10 @@ mod tests {
             crate::testing::TestNetworkView::new(),
         ));
         let inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
-        inner.uplink_watch.lock().note(peers_before, std::time::Instant::now());
+        // Long enough at `peers_before` for the watch to take it as normal.
+        for _ in 0..100 {
+            inner.uplink_watch.lock().note(peers_before, std::time::Instant::now());
+        }
 
         inner.run_pipeline().await;
 
@@ -4037,6 +4043,99 @@ mod tests {
     async fn a_drained_channel_is_closed_during_the_hold() -> anyhow::Result<()> {
         let hold = ChannelLifecycleConfig::default().restart.startup_close_grace_period;
         assert_eq!(closes_after_losing_all_peers(100, 0, hold).await?, 1);
+        Ok(())
+    }
+
+    /// Runs the strategy loop over two ticks, one second apart, on a node with 100 connected
+    /// peers and open channels to ALICE and CHRIS, who are never connected and so are due
+    /// to close from the second tick on. With `outage_between_ticks`, all 100 peers are gone for
+    /// a few sampling intervals between the two ticks and back before the second. Returns
+    /// how many of the two channels the second tick started to close.
+    async fn closes_on_the_second_tick(outage_between_ticks: bool) -> anyhow::Result<usize> {
+        use crate::strategy::Strategy as _;
+
+        let c1 = ChannelEntry::builder()
+            .between(*BOB, *ALICE)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let c2 = ChannelEntry::builder()
+            .between(*BOB, *CHRIS)
+            .amount(5_u32)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(0)
+            .build()?;
+        let blokli_sim = BlokliTestStateBuilder::default()
+            .with_generated_accounts(
+                &[&*ALICE, &*BOB, &*CHRIS],
+                true,
+                XDaiBalance::new_base(1),
+                HoprBalance::new_base(1000),
+            )
+            .with_channels([c1, c2])
+            .build_dynamic_client([1; Address::SIZE].into())
+            .with_tx_simulation_delay(std::time::Duration::ZERO);
+        let connector = Arc::new(create_test_blokli_connector(&BOB_KP, blokli_sim, [1; Address::SIZE].into()).await?);
+        register_test_safe(&*connector, *BOB).await?;
+
+        let mut cfg = ChannelLifecycleConfig::default();
+        cfg.population.min_open_channels = 0;
+        cfg.restart.startup_observation_period = Duration::ZERO;
+        cfg.closure.close_after_disconnected_ticks = 2;
+        cfg.closure.close_max_concurrent = 2;
+        cfg.tick_interval = Duration::from_secs(1);
+        cfg.jitter = Duration::ZERO;
+
+        let others: Vec<Address> = (100..200u8).map(|i| [i; Address::SIZE].into()).collect();
+        let network = crate::testing::TestNetworkView::new();
+        others.iter().for_each(|peer| network.connect(peer));
+        let node = Arc::new(crate::testing::LifecycleNode::with_views(
+            Arc::clone(&connector),
+            crate::testing::TestGraph::new(&BOB),
+            network.clone(),
+        ));
+        let mut inner = fresh_inner_over(cfg, Arc::new(selector::DefaultSelector), node);
+        let started = std::time::Instant::now();
+        let strategy = tokio::spawn(async move { inner.run().await });
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if outage_between_ticks {
+            others.iter().for_each(|peer| network.disconnect(peer));
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        others.iter().for_each(|peer| network.connect(peer));
+
+        tokio::time::sleep(Duration::from_millis(1700).saturating_sub(started.elapsed())).await;
+        strategy.abort();
+
+        // A close holds its slot only until its transaction confirms, so count the
+        // channels that have entered their notice period instead.
+        let mut closing = 0;
+        for destination in [&*ALICE, &*CHRIS] {
+            let channel = connector.channel_by_parties(&BOB, destination)?;
+            if channel.is_some_and(|channel| matches!(channel.status, ChannelStatus::PendingToClose(_))) {
+                closing += 1;
+            }
+        }
+        Ok(closing)
+    }
+
+    /// An outage that begins and ends between two ticks leaves no trace in either tick's
+    /// snapshot. The samples the run loop takes in between are what hold the closes.
+    #[tokio::test]
+    async fn an_outage_between_two_ticks_holds_the_closes_of_the_next_tick() -> anyhow::Result<()> {
+        assert!(
+            closes_on_the_second_tick(false).await? > 0,
+            "without an outage the second tick starts closing"
+        );
+        assert_eq!(
+            closes_on_the_second_tick(true).await?,
+            0,
+            "an outage seen only between ticks holds every close"
+        );
         Ok(())
     }
 
