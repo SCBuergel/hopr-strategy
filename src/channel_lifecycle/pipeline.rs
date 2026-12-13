@@ -770,15 +770,6 @@ where
     // Pipeline
     // ─────────────────────────────────────────────────────────────────────
 
-    /// `tick` is a fresh, monotonically increasing number per call — every `debug!`/
-    /// `warn!` this tick's pipeline emits inherits it as a span field, so log lines from
-    /// concurrent or closely spaced ticks (e.g. a tick-interval fire racing an
-    /// event-driven handler) can still be told apart.
-    #[tracing::instrument(
-        level = "debug",
-        skip(self),
-        fields(tick = self.tick_counter.fetch_add(1, Ordering::Relaxed))
-    )]
     /// Feeds the connected-peer count to the uplink watch.
     ///
     /// Called between ticks and at the start of each one, so an outage is also seen
@@ -795,6 +786,15 @@ where
         }
     }
 
+    /// `tick` is a fresh, monotonically increasing number per call — every `debug!`/
+    /// `warn!` this tick's pipeline emits inherits it as a span field, so log lines from
+    /// concurrent or closely spaced ticks (e.g. a tick-interval fire racing an
+    /// event-driven handler) can still be told apart.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self),
+        fields(tick = self.tick_counter.fetch_add(1, Ordering::Relaxed))
+    )]
     pub(super) async fn run_pipeline(&self) {
         self.sample_uplink();
         if let Err(e) = self.pipeline_inner().await {
